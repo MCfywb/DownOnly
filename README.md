@@ -3,7 +3,7 @@
 
 [![Go Version](https://img.shields.io/badge/Go-1.22+-00ADD8?style=flat&logo=go)](https://golang.org)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Linux-blue)](https://github.com/EchoPing07/DownOnly/releases)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows-blue)](https://github.com/EchoPing07/DownOnly/releases)
 
 ---
 
@@ -26,7 +26,7 @@
 - **黑洞机制**：采用 `io.Discard` 技术，下载数据在内存中直接丢弃，**0 磁盘写入**
 - **闪存友好**：保护 eMMC、SSD 等存储介质的硬件寿命；配置与统计仅在内容实际变化时落盘，日志按 JSONL 逐条追加（不再整文件重写），稳态磁盘写入低至每天几十 KB
 - **低内存占用**：运行时仅占用 **6-15MB** 内存，512MB 设备也能流畅运行；HTTP 连接全局复用，长时间下载不泄漏 goroutine
-- **低优先级运行**：Linux 下自动设置进程优先级为最低（nice 19），避免影响其他服务
+- **低优先级运行**：Linux 下自动设置进程优先级为最低（nice 19），Windows 下设为 Idle 优先级，避免影响其他服务
 
 ### 📊 专业审计系统
 - **实时监控**：Mbps 级速率统计 + 30 秒实时折线图
@@ -228,15 +228,54 @@ docker-compose up -d
 
 ---
 
+### 方式四：Windows 部署
+
+Windows 下无需 root / systemd，直接运行单个可执行文件即可（`install.sh` 仅适用于 Linux）。
+
+**使用预编译包**：从 Releases 下载对应架构的压缩包（`downonly_windows_amd64_<版本>.zip` / `downonly_windows_arm64_<版本>.zip`），解压后运行：
+
+```powershell
+New-Item -ItemType Directory -Force data | Out-Null
+.\downonly.exe          # 默认监听 8080；可指定端口：.\downonly.exe 9999
+```
+
+**从源码构建**（PowerShell，Go 1.22+）：
+
+```powershell
+git clone https://github.com/EchoPing07/DownOnly.git
+cd DownOnly
+go mod tidy
+go build -ldflags="-s -w" -o downonly.exe .
+.\downonly.exe
+```
+
+在其他平台交叉编译 Windows 版本：
+
+```bash
+GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o downonly.exe .
+```
+
+**Windows 注意事项：**
+- 数据目录固定为当前工作目录下的 `data\`（`config.json`、`stats.json`、`logs\`），与 Linux 格式完全通用
+- 首次监听端口时 Windows 防火墙会弹窗，请允许专用网络访问；局域网访问地址为 `http://<本机IP>:8080`
+- 按 `Ctrl+C` 或关闭控制台窗口会触发优雅退出并保存数据；文件权限位在 Windows 上仅映射只读属性
+- 需要后台常驻时可用 NSSM 注册为 Windows 服务（`nssm install DownOnly <路径>\downonly.exe`，工作目录设为程序所在目录），或使用“任务计划程序”开机启动
+- 端口被占用时可指定其他端口：`.\downonly.exe 9999`
+
+---
+
 ## 📂 目录结构
 
 ```
 DownOnly/
-├── downonly                # 主程序二进制文件
+├── downonly                # 主程序二进制文件（Windows 下为 downonly.exe）
 ├── main.go                 # 后端源代码
 ├── main_test.go            # 单元测试
 ├── priority_linux.go       # Linux 低优先级设置
-├── priority_other.go       # 非 Linux 平台
+├── priority_windows.go     # Windows 低优先级与控制台 UTF-8 代码页
+├── priority_other.go       # 其他平台（macOS/BSD 等）
+├── replacefile_windows.go  # Windows 原子替换（清只读属性 + 重试）
+├── replacefile_other.go    # 类 Unix 原子替换
 ├── index.html              # 前端 WebUI
 ├── Dockerfile              # Docker 多阶段构建配置
 ├── icons/                  # SVG 图标资源
@@ -363,6 +402,13 @@ netstat -tuln | grep 8080
 
 # 检查是否开启了公网访问（默认仅允许局域网访问）
 # 如果从公网访问，需在 WebUI 策略配置中开启"允许公网访问"
+```
+
+Windows（PowerShell）：
+```powershell
+Get-Process downonly -ErrorAction SilentlyContinue   # 检查进程
+netstat -ano | findstr :8080                         # 检查端口占用
+Get-Content .\data\sys_err.log -Wait                 # 如启用了重定向查看日志
 ```
 
 ### 2. 流量统计不准确
