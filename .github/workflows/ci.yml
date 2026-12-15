@@ -23,3 +23,25 @@ jobs:
 
       - name: Test
         run: go test -race ./...
+
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          cache: false
+
+      - name: Vet
+        run: go vet ./...
+
+      # Windows 默认未启用 CGO/gcc，跳过 -race；其余测试与 Linux 保持一致
+      - name: Test
+        run: go test ./...
+
+      - name: Build
+        run: go build -ldflags="-s -w" -o downonly.exe .
