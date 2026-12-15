@@ -357,7 +357,7 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	if _, err := tmp.Write(data); err != nil { tmp.Close(); os.Remove(name); return err }
 	if err := tmp.Close(); err != nil { os.Remove(name); return err }
 	if err := os.Chmod(name, perm); err != nil { os.Remove(name); return err }
-	if err := os.Rename(name, path); err != nil { os.Remove(name); return err }
+	if err := replaceFile(name, path); err != nil { os.Remove(name); return err }
 	return nil
 }
 
@@ -1667,7 +1667,7 @@ func main() {
 
 	http.HandleFunc("/icons/", app.blockPublicMiddleware(func(w http.ResponseWriter, r *http.Request) {
 		name := strings.TrimPrefix(r.URL.Path, "/icons/")
-		if name == "" || strings.Contains(name, "..") || strings.Contains(name, "/") {
+		if name == "" || strings.Contains(name, "..") || strings.Contains(name, "/") || strings.Contains(name, "\\") {
 			http.NotFound(w, r); return
 		}
 		data, err := iconsFS.ReadFile("icons/" + name)

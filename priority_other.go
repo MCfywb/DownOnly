@@ -1,7 +1,7 @@
-//go:build !linux
+//go:build !linux && !windows
 
 package main
 
 func setLowPriority() {
-	// Windows: no-op, low priority not critical for background download
+	// 其他平台（macOS/BSD 等）：暂不调整优先级
 }

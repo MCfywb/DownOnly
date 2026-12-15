@@ -529,6 +529,21 @@ func TestWriteFileAtomic(t *testing.T) {
 	if len(leftovers) != 0 {
 		t.Errorf("temp files leaked: %v", leftovers)
 	}
+
+	// 覆盖已存在且只读的目标文件（Windows 上需先清除只读属性才能替换）
+	if err := os.Chmod(path, 0444); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFileAtomic(path, []byte(`{"k":2}`), 0600); err != nil {
+		t.Fatalf("writeFileAtomic overwrite read-only: %v", err)
+	}
+	data, err = os.ReadFile(path)
+	if err != nil || string(data) != `{"k":2}` {
+		t.Errorf("overwrite content mismatch: %q, %v", data, err)
+	}
+	if err := os.Chmod(path, 0600); err != nil { // 保证 TempDir 在 Windows 上可清理
+		t.Fatal(err)
+	}
 }
 
 // --- issue #13：持久化写放大与内存优化回归测试 ---
