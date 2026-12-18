@@ -9,10 +9,11 @@ data/
 go.work
 bin/
 obj/
+build/
 
 # æ“ä½œç³»ç»Ÿä¸´æ—¶æ–‡ä»¶
 .DS_Store
 Thumbs.db
 
-# Obsidian ±à¼­Æ÷ÅäÖÃ
+# Obsidian ï¿½à¼­ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½
 .obsidian/
