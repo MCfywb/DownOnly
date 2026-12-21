@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,7 +10,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1215,4 +1218,154 @@ func TestHandleStatusStalledIndicator(t *testing.T) {
 	app.speedHistory = append([]float64(nil), zeros...)
 	app.status = "sleeping"
 	checkStalled(false, "sleeping 态")
+}
+
+// --- issue #15：动态地址占位符 ---
+
+// TestResolveURL 验证动态占位符展开、格式、唯一性及 SSRF 边界（不修改 host/scheme）
+func TestResolveURL(t *testing.T) {
+	uuidRe := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+	randRe := regexp.MustCompile(`^[0-9a-f]{16}$`)
+
+	// 无占位符原样返回
+	plain := "https://example.com/file.bin?a=1&b=2"
+	if got := resolveURL(plain); got != plain {
+		t.Errorf("plain URL changed: %q -> %q", plain, got)
+	}
+
+	// {timestamp} 展开为当前毫秒时间戳
+	before := time.Now().UnixMilli()
+	tsURL := resolveURL("https://example.com/shmfile/100?tag={timestamp}")
+	after := time.Now().UnixMilli()
+	tsStr := strings.TrimPrefix(tsURL, "https://example.com/shmfile/100?tag=")
+	ts, err := strconv.ParseInt(tsStr, 10, 64)
+	if err != nil || ts < before || ts > after {
+		t.Errorf("timestamp URL invalid: got %q (range [%d, %d])", tsURL, before, after)
+	}
+
+	// {uuid} 展开为合法 UUID v4，且每次调用不同
+	u1 := strings.TrimPrefix(resolveURL("https://example.com/shmfile/100?tag={uuid}"), "https://example.com/shmfile/100?tag=")
+	u2 := strings.TrimPrefix(resolveURL("https://example.com/shmfile/100?tag={uuid}"), "https://example.com/shmfile/100?tag=")
+	if !uuidRe.MatchString(u1) || !uuidRe.MatchString(u2) {
+		t.Errorf("invalid uuid v4: u1=%q u2=%q", u1, u2)
+	}
+	if u1 == u2 {
+		t.Errorf("uuid should vary across calls: %q", u1)
+	}
+
+	// {rand} 展开为 16 位小写十六进制串，且每次调用不同
+	r1 := strings.TrimPrefix(resolveURL("https://example.com/shmfile/100?tag={rand}"), "https://example.com/shmfile/100?tag=")
+	r2 := strings.TrimPrefix(resolveURL("https://example.com/shmfile/100?tag={rand}"), "https://example.com/shmfile/100?tag=")
+	if !randRe.MatchString(r1) || !randRe.MatchString(r2) {
+		t.Errorf("invalid rand hex: r1=%q r2=%q", r1, r2)
+	}
+	if r1 == r2 {
+		t.Errorf("rand should vary across calls: %q", r1)
+	}
+
+	// path 中展开且保留未识别占位符与百分号编码
+	mixed := resolveURL("https://example.com/files/{rand}.bin?k={unknown}&s=hello%20world")
+	if !strings.HasPrefix(mixed, "https://example.com/files/") ||
+		!strings.Contains(mixed, ".bin?k={unknown}&s=hello%20world") ||
+		strings.Contains(mixed, "{rand}") {
+		t.Errorf("unexpected mixed URL: %q", mixed)
+	}
+
+	// RawPath 含百分号编码（如 %2F、%20）与动态占位符并存时，须保留原编码（Path/RawPath 共享同一展开结果）
+	encodedPath := resolveURL("https://example.com/a%2Fb/hello%20world/{rand}.bin")
+	if !strings.HasPrefix(encodedPath, "https://example.com/a%2Fb/hello%20world/") ||
+		!strings.HasSuffix(encodedPath, ".bin") ||
+		strings.Contains(encodedPath, "{rand}") {
+		t.Errorf("encoded RawPath lost or unexpanded: %q", encodedPath)
+	}
+	encodedRand := strings.TrimSuffix(
+		strings.TrimPrefix(encodedPath, "https://example.com/a%2Fb/hello%20world/"),
+		".bin",
+	)
+	if !randRe.MatchString(encodedRand) {
+		t.Errorf("invalid rand hex in encoded path: %q", encodedRand)
+	}
+
+	// SSRF 边界：host 中的占位符不被替换（net/url 亦拒绝含 '{' 的主机名，isAllowedURL 会直接拦截）
+	hostTpl := "http://{uuid}.example.com/file?tag={rand}"
+	if got := resolveURL(hostTpl); got != hostTpl {
+		t.Errorf("host placeholder URL should stay unchanged, got %q", got)
+	}
+	if ok, transient := isAllowedURL(hostTpl); ok || transient {
+		t.Errorf("isAllowedURL(%q) = (%v, %v), want (false, false)", hostTpl, ok, transient)
+	}
+
+	// 非法 URL 原样返回
+	bad := "://invalid{uuid}"
+	if got := resolveURL(bad); got != bad {
+		t.Errorf("invalid URL changed: %q -> %q", bad, got)
+	}
+}
+
+// TestDoDownloadExpandsDynamicURL 验证 doDownload 每次请求均展开新的动态参数
+func TestDoDownloadExpandsDynamicURL(t *testing.T) {
+	var seen []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.URL.RequestURI())
+		w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	app := &App{}
+	app.isRunning.Store(true)
+	app.currentSpeedLimit.Store(100)
+
+	tpl := srv.URL + "/shmfile/100?tag={uuid}"
+	for i := 0; i < 2; i++ {
+		if _, err := app.doDownload(tpl); err != nil {
+			t.Fatalf("download %d: %v", i, err)
+		}
+	}
+	if len(seen) != 2 {
+		t.Fatalf("expected 2 requests, got %d", len(seen))
+	}
+	if strings.Contains(seen[0], "{uuid}") || strings.Contains(seen[1], "{uuid}") {
+		t.Fatalf("placeholder was not expanded: %v", seen)
+	}
+	if seen[0] == seen[1] {
+		t.Errorf("expected distinct dynamic tags per request, got %v", seen)
+	}
+}
+
+// TestCompatTLSConfig 验证兼容配置包含 Go 默认安全套件及静态 RSA-GCM 兼容套件，且不跳过证书校验
+// （注：crypto/tls 会忽略 CipherSuites 顺序，此处按集合校验成员而非依赖下标）
+func TestCompatTLSConfig(t *testing.T) {
+	cfg := compatTLSConfig()
+	if cfg.InsecureSkipVerify {
+		t.Fatal("InsecureSkipVerify must remain false")
+	}
+	if cfg.MinVersion != tls.VersionTLS12 {
+		t.Errorf("MinVersion = %#x, want TLS 1.2 (%#x)", cfg.MinVersion, tls.VersionTLS12)
+	}
+	if downloadTransport.ForceAttemptHTTP2 {
+		t.Error("downloadTransport.ForceAttemptHTTP2 should remain false (HTTP/1.1)")
+	}
+	if !testTransport.ForceAttemptHTTP2 {
+		t.Error("testTransport.ForceAttemptHTTP2 should remain true (matches DefaultTransport)")
+	}
+	defaults := tls.CipherSuites()
+	want := make(map[uint16]bool, len(defaults)+2)
+	for _, d := range defaults {
+		want[d.ID] = true
+	}
+	want[tls.TLS_RSA_WITH_AES_256_GCM_SHA384] = true
+	want[tls.TLS_RSA_WITH_AES_128_GCM_SHA256] = true
+
+	if len(cfg.CipherSuites) != len(want) {
+		t.Fatalf("len(CipherSuites) = %d, want %d", len(cfg.CipherSuites), len(want))
+	}
+	got := make(map[uint16]bool, len(cfg.CipherSuites))
+	for _, id := range cfg.CipherSuites {
+		got[id] = true
+	}
+	for id := range want {
+		if !got[id] {
+			t.Errorf("missing cipher suite %#x", id)
+		}
+	}
 }

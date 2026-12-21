@@ -4,7 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	crand "crypto/rand"
+	"crypto/tls"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -690,11 +693,34 @@ var userAgents = []string{
 	"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/122.0.0.0 Safari/537.36",
 }
 
+// compatTLSConfig 返回兼容旧版 TLS 1.2 RSA-GCM 套件的 TLS 配置：
+// 在 Go 默认安全套件基础上加入静态 RSA AES-GCM（如广东电信测速节点 gz.10000gd.tech:12348）。
+// 注：crypto/tls 会忽略 CipherSuites 切片顺序并自行排序，且 TLS 1.3 套件不受此字段影响；
+// 始终保持证书校验开启。
+func compatTLSConfig() *tls.Config {
+	defaults := tls.CipherSuites()
+	suites := make([]uint16, 0, len(defaults)+2)
+	for _, s := range defaults {
+		suites = append(suites, s.ID)
+	}
+	suites = append(suites,
+		tls.TLS_RSA_WITH_AES_256_GCM_SHA384,
+		tls.TLS_RSA_WITH_AES_128_GCM_SHA256,
+	)
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		CipherSuites: suites,
+	}
+}
+
 // downloadTransport 全局复用：http.Transport 持有的空闲连接随其自身生命周期管理，
 // 每次下载新建 Transport 会导致连接与 readLoop/writeLoop goroutine 累积泄漏
 // （修复前实测：高频小文件场景 100 秒内泄漏 239 对 goroutine，内存涨至 173 MB）。
+// 刻意不开启 ForceAttemptHTTP2，保持与历史版本一致的 HTTP/1.1：单流串行限速下载
+// 用不到多路复用，还可避免 HTTP/2 默认 4 MiB 单流用户态缓冲与帧开销。
 var downloadTransport = &http.Transport{
 	DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+	TLSClientConfig:       compatTLSConfig(),
 	TLSHandshakeTimeout:   10 * time.Second,
 	ResponseHeaderTimeout: 30 * time.Second,
 	IdleConnTimeout:       90 * time.Second,
@@ -1030,6 +1056,74 @@ func sleepContext(ctx context.Context, d time.Duration) bool {
 	}
 }
 
+// newUUIDv4 生成随机 RFC 4122 v4 UUID（crypto/rand 失败时回退 math/rand）
+func newUUIDv4() string {
+	var b [16]byte
+	if _, err := crand.Read(b[:]); err != nil {
+		for i := range b { b[i] = byte(rand.Intn(256)) }
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	var dst [36]byte
+	hex.Encode(dst[0:8], b[0:4])
+	dst[8] = '-'
+	hex.Encode(dst[9:13], b[4:6])
+	dst[13] = '-'
+	hex.Encode(dst[14:18], b[6:8])
+	dst[18] = '-'
+	hex.Encode(dst[19:23], b[8:10])
+	dst[23] = '-'
+	hex.Encode(dst[24:36], b[10:16])
+	return string(dst[:])
+}
+
+// newRandHex 生成 16 位随机小写十六进制字符串
+func newRandHex() string {
+	var b [8]byte
+	if _, err := crand.Read(b[:]); err != nil {
+		for i := range b { b[i] = byte(rand.Intn(256)) }
+	}
+	var dst [16]byte
+	hex.Encode(dst[:], b[:])
+	return string(dst[:])
+}
+
+// expandURLPlaceholders 展开路径/查询串中的动态占位符
+func expandURLPlaceholders(s string) string {
+	if !strings.ContainsRune(s, '{') { return s }
+	if strings.Contains(s, "{timestamp}") {
+		s = strings.ReplaceAll(s, "{timestamp}", strconv.FormatInt(time.Now().UnixMilli(), 10))
+	}
+	if strings.Contains(s, "{uuid}") {
+		s = strings.ReplaceAll(s, "{uuid}", newUUIDv4())
+	}
+	if strings.Contains(s, "{rand}") {
+		s = strings.ReplaceAll(s, "{rand}", newRandHex())
+	}
+	return s
+}
+
+// resolveURL 在发起请求前展开 URL 中的动态占位符（仅作用于 path/query，
+// 保持 scheme/host 不变，避免占位符绕过 SSRF 校验）。无占位符或解析失败时原样返回。
+func resolveURL(rawURL string) string {
+	if !strings.ContainsRune(rawURL, '{') { return rawURL }
+	u, err := url.Parse(rawURL)
+	if err != nil { return rawURL }
+	if u.RawPath != "" {
+		// 只展开 RawPath 一次再反解回 Path，避免两边随机值不同导致 EscapedPath 丢弃 RawPath
+		if expanded := expandURLPlaceholders(u.RawPath); expanded != u.RawPath {
+			u.RawPath = expanded
+			if p, err := url.PathUnescape(expanded); err == nil {
+				u.Path = p
+			}
+		}
+	} else {
+		u.Path = expandURLPlaceholders(u.Path)
+	}
+	u.RawQuery = expandURLPlaceholders(u.RawQuery)
+	return u.String()
+}
+
 // doDownload 执行单次 HTTP 下载，按速率限制节流并累计流量。
 // 通过带 cause 的 context 统一响应用户停止/调度限额、慢速切源与读空闲超时，
 // 避免黑洞 TCP 连接永久阻塞在 resp.Body.Read。
@@ -1063,7 +1157,7 @@ func (app *App) doDownload(rawURL string) (uint64, error) {
 		cancel(nil)
 	}()
 
-	req, err := http.NewRequestWithContext(ctx, "GET", rawURL, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", resolveURL(rawURL), nil)
 	if err != nil { return 0, err }
 	req.Header.Set("User-Agent", userAgents[rand.Intn(len(userAgents))])
 	req.Header.Set("Cache-Control", "no-cache")
@@ -1368,8 +1462,16 @@ func (app *App) handleLogs(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]interface{}{"entries": entries})
 }
 
-// testClient 源探测专用客户端：底层 DefaultTransport 全局共享，包级复用避免每次请求新建
-var testClient = &http.Client{Timeout: 10 * time.Second}
+// testTransport 源探测专用传输层：继承默认参数并复用 TLS 1.2 RSA-GCM 兼容配置
+var testTransport = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.TLSClientConfig = compatTLSConfig()
+	t.ForceAttemptHTTP2 = true
+	return t
+}()
+
+// testClient 源探测专用客户端：包级复用避免每次请求新建
+var testClient = &http.Client{Timeout: 10 * time.Second, Transport: testTransport}
 
 // handleTestURL 探测指定 URL 的可达性（GET + Range 只取 1 字节）。
 // 测试结果同步更新 URL 状态：通过则 failed/unknown→normal（slow 不变）；失败则 normal/unknown→failed（slow/failed 不变）。
@@ -1390,7 +1492,7 @@ func (app *App) handleTestURL(w http.ResponseWriter, r *http.Request) {
 		respondTest(false)
 		return
 	}
-	req, err := http.NewRequest("GET", rawURL, nil)
+	req, err := http.NewRequest("GET", resolveURL(rawURL), nil)
 	if err != nil {
 		app.applyTestResult(rawURL, false)
 		respondTest(false)
@@ -1404,7 +1506,9 @@ func (app *App) handleTestURL(w http.ResponseWriter, r *http.Request) {
 		respondTest(false)
 		return
 	}
-	io.Copy(io.Discard, resp.Body)
+	// 至多读取 1 字节即关闭，避免忽略 Range 的大文件接口（如 /shmfile/100）被整包读完导致超时误判失败
+	var probeBuf [1]byte
+	_, _ = resp.Body.Read(probeBuf[:])
 	resp.Body.Close()
 	ok := resp.StatusCode >= 200 && resp.StatusCode < 400
 	app.applyTestResult(rawURL, ok)
